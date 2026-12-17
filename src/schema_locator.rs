@@ -104,17 +104,19 @@ impl SchemaKey {
 /// See also the code of `SchemaKey` for more info
 pub struct SchemaLocator {
     schemas: Mutex<HashMap<SchemaKey, Arc<Schema>>>,
-    /// Cache of `TraceEventInfo` for classic events, keyed by (provider_guid, real_event_id).
+    /// Cache of `TraceEventInfo` for classic events, keyed by `(provider_guid, real_event_id, tdh_version)`.
     /// The expensive TDH call is done at most once per event type.
-    classic_tei_cache: Mutex<HashMap<(GUID, u16), Arc<TraceEventInfo>>>,
+    classic_tei_cache: Mutex<HashMap<(GUID, u16, u8), Arc<TraceEventInfo>>>,
     /// Provider GUIDs known to emit classic (EventlogClassic) events.
     ///
     /// Populated at provider registration time by querying TDH for provider keywords
     /// (see [`Self::detect_and_register_classic_provider`]).
-    /// Events from these providers are transparently parsed using the classic binary format.
+    /// Events from these providers whose ETW header carries `event_id == 0` are
+    /// transparently parsed using the classic binary format; manifest events from
+    /// mixed providers (non-zero `event_id`) go straight through normal TDH lookup.
     ///
-    /// Uses `RwLock` because reads (`is_classic_provider`) happen on every event while
-    /// writes (`register_classic_provider`) only happen during provider setup.
+    /// Uses `RwLock` because reads (`is_classic_provider`) happen when `event_id == 0`
+    /// while writes (`register_classic_provider`) only happen during provider setup.
     classic_providers: RwLock<HashSet<GUID>>,
 }
 
@@ -200,9 +202,14 @@ impl SchemaLocator {
     /// };
     /// ```
     pub fn event_schema(&self, event: &EventRecord) -> SchemaResult<Arc<Schema>> {
-        // Provider-level check: if this provider was detected (or manually registered)
-        // as a classic EventLog provider, route through the classic parsing path.
-        if self.is_classic_provider(&event.provider_id()) {
+        // Classic (EventlogClassic) events always arrive with event_id == 0 in the ETW
+        // header, with the real event ID embedded inside the binary UserData payload.
+        // Mixed providers (e.g. WinRM, Winlogon, ProcessExitMonitor, WMI, Kerberos)
+        // emit both classic events (wire event_id == 0) and standard manifest events
+        // (non-zero event_id), so only route event_id == 0 through the classic path.
+        if event.event_id() == 0
+            && (event.is_classic_event() || self.is_classic_provider(&event.provider_id()))
+        {
             match self.classic_event_schema(event) {
                 Ok(schema) => return Ok(schema),
                 Err(e) => {
@@ -235,8 +242,8 @@ impl SchemaLocator {
 
     /// Internal: resolve a classic (EventlogClassic) event.
     ///
-    /// 1. Parse the binary UserData to extract real_event_id, source_name, SID, strings.
-    /// 2. Get or cache the `TraceEventInfo` for (provider_guid, real_event_id).
+    /// 1. Parse the binary UserData to extract real_event_id, qualifier, source_name, SID, strings.
+    /// 2. Get or cache the `TraceEventInfo` for `(provider_guid, real_event_id, tdh_version)`.
     /// 3. Re-encode the strings as a synthetic UserData buffer (null-terminated UTF-16LE).
     /// 4. Build `ClassicMetadata` with TDH-resolved channel and event message.
     /// 5. Return a fresh (non-cached) `Schema` with the shared TEI and per-event classic data.
@@ -244,8 +251,11 @@ impl SchemaLocator {
         // Step 1: Parse the binary payload
         let raw = classic::parse_classic_user_data(event.user_buffer())?;
 
-        // Step 2: Get or cache TraceEventInfo for (provider_guid, real_event_id)
-        let cache_key = (event.provider_id(), raw.real_event_id);
+        // Step 2: Get or cache TraceEventInfo for (provider_guid, real_event_id, tdh_version).
+        // TDH encodes the low byte of the classic qualifier (Win32 message facility code) in
+        // EventDescriptor.Version (e.g. 0 for SCM 0x4000, 6 for Volsnap 0xC006, 7 for WinRM 0x0007).
+        let tdh_version = (raw.qualifier & 0x00ff) as u8;
+        let cache_key = (event.provider_id(), raw.real_event_id, tdh_version);
         let te_info = {
             let mut cache = self.classic_tei_cache.lock().unwrap();
             match cache.get(&cache_key) {
@@ -254,7 +264,16 @@ impl SchemaLocator {
                     let tei = TraceEventInfo::build_from_event_with_id(
                         event,
                         raw.real_event_id,
-                    ).map_err(ClassicParseError::from)?;
+                        tdh_version,
+                    )
+                    .or_else(|e| {
+                        if tdh_version != 0 {
+                            TraceEventInfo::build_from_event_with_id(event, raw.real_event_id, 0)
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .map_err(ClassicParseError::from)?;
                     let tei = Arc::new(tei);
                     cache.insert(cache_key, Arc::clone(&tei));
                     tei
@@ -288,5 +307,152 @@ impl SchemaLocator {
         };
         let schema = Schema::new_classic(te_info, classic_data);
         Ok(Arc::new(schema))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classic::EVENTLOG_CLASSIC_KEYWORD;
+    use crate::parser::Parser;
+    use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+
+    fn build_classic_payload(
+        real_event_id: u16,
+        qualifier: u16,
+        source_name: &str,
+        strings: &[&str],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0i64.to_le_bytes()); // FILETIME
+        buf.extend_from_slice(&real_event_id.to_le_bytes());
+        buf.extend_from_slice(&qualifier.to_le_bytes());
+        let src: Vec<u16> = source_name.encode_utf16().chain(std::iter::once(0)).collect();
+        buf.extend_from_slice(&(src.len() as u16).to_le_bytes());
+        for w in src {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes()); // empty SID
+        buf.extend_from_slice(&(strings.len() as u16).to_le_bytes());
+        for s in strings {
+            for w in s.encode_utf16() {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf.extend_from_slice(&[0u8, 0]);
+        }
+        buf
+    }
+
+    fn make_record(
+        provider: GUID,
+        event_id: u16,
+        version: u8,
+        keyword: u64,
+        user_data: &[u8],
+    ) -> EventRecord {
+        let mut raw: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        raw.EventHeader.ProviderId = provider;
+        raw.EventHeader.EventDescriptor.Id = event_id;
+        raw.EventHeader.EventDescriptor.Version = version;
+        raw.EventHeader.EventDescriptor.Keyword = keyword;
+        if !user_data.is_empty() {
+            raw.UserData = user_data.as_ptr() as *mut _;
+            raw.UserDataLength = user_data.len() as u16;
+        }
+        EventRecord(raw)
+    }
+
+    #[test]
+    fn mixed_provider_parses_both_classic_and_manifest_events() {
+        // Microsoft-Windows-ProcessExitMonitor defines event 3000 twice:
+        // version 0 (win:EventlogClassic) and version 1 (manifest).
+        let guid = GUID::from_u128(0xFD771D53_8492_4057_8E35_8C02813AF49B);
+        let locator = SchemaLocator::new();
+        locator.detect_and_register_classic_provider(&guid);
+        assert!(locator.is_classic_provider(&guid));
+
+        // 1. Classic event arrives with wire event_id == 0 and binary classic payload.
+        let classic_buf = build_classic_payload(
+            3000,
+            0x4000,
+            "ProcessExitMonitor",
+            &["notepad.exe", "0", "0x1", "0x2"],
+        );
+        let classic_rec = make_record(guid, 0, 0, 0, &classic_buf);
+        let classic_schema = locator
+            .event_schema(&classic_rec)
+            .expect("classic event 3000 v0 should resolve");
+        assert!(classic_schema.classic_metadata().is_some());
+        assert_eq!(classic_schema.event_id(), 3000);
+        assert_eq!(classic_schema.event_version(), 0);
+
+        let parser = Parser::create(&classic_rec, &classic_schema);
+        let first_prop = classic_schema.properties()[0].name.as_str();
+        let val: String = parser.try_parse(first_prop).expect("first string property");
+        assert_eq!(val, "notepad.exe");
+
+        // 2. Manifest event arrives with non-zero wire event_id == 3000, version 1.
+        // Even if its UserData happens to be a valid classic binary payload for a
+        // different event (3001), it must NOT be routed through the classic parser.
+        let decoy_classic_buf =
+            build_classic_payload(3001, 0x4000, "ProcessExitMonitor", &["decoy"]);
+        let manifest_rec = make_record(guid, 3000, 1, 0, &decoy_classic_buf);
+        let manifest_schema = locator
+            .event_schema(&manifest_rec)
+            .expect("manifest event 3000 v1 should resolve");
+        assert!(
+            manifest_schema.classic_metadata().is_none(),
+            "manifest event must not be misparsed as classic"
+        );
+        assert_eq!(manifest_schema.event_id(), 3000);
+        assert_eq!(manifest_schema.event_version(), 1);
+    }
+
+    #[test]
+    fn mixed_provider_resolves_nonzero_classic_qualifier_version() {
+        // Microsoft-Windows-WinRM classic events use qualifier 0x0007 -> TDH Version 7,
+        // while its manifest events (e.g. event 6) have non-zero wire event IDs.
+        let guid = GUID::from_u128(0xA7975C8F_AC13_49F1_87DA_5A984A4AB417);
+        let locator = SchemaLocator::new();
+        locator.detect_and_register_classic_provider(&guid);
+        assert!(locator.is_classic_provider(&guid));
+
+        let classic_buf = build_classic_payload(10148, 0x0007, "WinRM", &[]);
+        let classic_rec = make_record(guid, 0, 0, 0, &classic_buf);
+        let classic_schema = locator
+            .event_schema(&classic_rec)
+            .expect("WinRM classic event 10148 (version 7) should resolve");
+        assert!(classic_schema.classic_metadata().is_some());
+        assert_eq!(classic_schema.event_id(), 10148);
+        assert_eq!(classic_schema.event_version(), 7);
+
+        let manifest_rec = make_record(guid, 6, 0, 0, &[]);
+        let manifest_schema = locator
+            .event_schema(&manifest_rec)
+            .expect("WinRM manifest event 6 should resolve");
+        assert!(manifest_schema.classic_metadata().is_none());
+        assert_eq!(manifest_schema.event_id(), 6);
+    }
+
+    #[test]
+    fn per_event_classic_keyword_resolves_without_provider_registration() {
+        // Even if a provider was not pre-registered (e.g. FileTrace), an event with
+        // wire event_id == 0 and the win:EventlogClassic keyword bit resolves as classic.
+        let scm_guid = GUID::from_u128(0x555908D1_A6D7_4695_8E1E_26931D2012F4);
+        let locator = SchemaLocator::new();
+        assert!(!locator.is_classic_provider(&scm_guid));
+
+        let buf = build_classic_payload(
+            7045,
+            0x4000,
+            "Service Control Manager",
+            &["Svc", "C:\\svc.exe", "user mode service", "demand start", "LocalSystem"],
+        );
+        let rec = make_record(scm_guid, 0, 0, EVENTLOG_CLASSIC_KEYWORD, &buf);
+        let schema = locator
+            .event_schema(&rec)
+            .expect("classic event with keyword bit should resolve");
+        assert!(schema.classic_metadata().is_some());
+        assert_eq!(schema.event_id(), 7045);
     }
 }

@@ -40,14 +40,18 @@
 //!
 //! 1. **Detection** — When a provider is added to a trace, `ferrisetw` queries TDH
 //!    for the provider's keyword definitions. If the provider advertises
-//!    `win:EventlogClassic`, all its events are routed through the classic parsing path.
+//!    `win:EventlogClassic`, it is registered in [`SchemaLocator`](crate::schema_locator::SchemaLocator).
+//!    At parse time, only events arriving with `EventDescriptor.Id == 0` (the wire ID
+//!    for `ReportEvent`-style events) are routed through the classic path; normal
+//!    manifest events from mixed providers (non-zero `Id`) use standard TDH resolution.
 //!
 //! 2. **Parsing** — [`parse_classic_user_data`] extracts the fixed header fields and
 //!    the replacement strings from the raw `UserData`.
 //!
-//! 3. **TDH resolution** — The real event ID is used to query TDH for the event's
-//!    schema (`TRACE_EVENT_INFO`), which provides the property names, channel name,
-//!    and event message template.
+//! 3. **TDH resolution** — The real event ID and version (`qualifier & 0xff`, the
+//!    Win32 message facility code) are used to query TDH for the event's schema
+//!    (`TRACE_EVENT_INFO`), which provides the property names, channel name, and
+//!    event message template.
 //!
 //! 4. **Re-encoding** — The replacement strings are re-encoded into a synthetic
 //!    null-terminated UTF-16LE buffer by [`encode_strings_as_user_data`], so that
@@ -313,6 +317,17 @@ pub(crate) fn parse_classic_user_data(data: &[u8]) -> Result<RawClassicRecord, C
     // --- NumStrings (u16) ---
     let num_strings = read_u16_le(data, &mut offset)? as usize;
 
+    // Each UTF-16LE string requires at least 2 bytes for its null terminator.
+    // Checking before Vec::with_capacity prevents huge allocations on malformed payloads.
+    if num_strings.saturating_mul(2) > data.len() - offset {
+        return Err(ClassicParseError::DataTooShort(format!(
+            "not enough data for {} strings at offset {}: have {} bytes remaining",
+            num_strings,
+            offset,
+            data.len() - offset
+        )));
+    }
+
     // --- N null-terminated wstrings ---
     let mut strings = Vec::with_capacity(num_strings);
     for i in 0..num_strings {
@@ -536,6 +551,17 @@ mod tests {
             }
             other => panic!("Expected InvalidField, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_excessive_num_strings_fails_without_overalloc() {
+        let mut payload = build_classic_payload(0, 1, 0, "A", &[], &[]);
+        // Overwrite NumStrings (last 2 bytes) with u16::MAX
+        let len = payload.len();
+        payload[len - 2..len].copy_from_slice(&u16::MAX.to_le_bytes());
+
+        let result = parse_classic_user_data(&payload);
+        assert!(matches!(result, Err(ClassicParseError::DataTooShort(_))));
     }
 
     #[test]
