@@ -85,6 +85,11 @@ impl Schema {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn event_version(&self) -> u8 {
+        self.te_info.event_version()
+    }
+
     /// Use the `decoding_source` function to obtain the [DecodingSource] from the `TRACE_EVENT_INFO`
     ///
     /// This getter returns the DecodingSource from the event, this value identifies the source used

@@ -131,17 +131,20 @@ impl TraceEventInfo {
     }
 
     /// Create an instance of `Self` by copying the given event's `EVENT_RECORD`,
-    /// patching the `EventDescriptor.Id` to `override_event_id`, and querying TDH.
+    /// patching `EventDescriptor.Id` and `EventDescriptor.Version`, and querying TDH.
     ///
     /// This is used for classic (EventlogClassic) events whose real event ID is embedded
-    /// in the binary payload rather than in the ETW header.
+    /// in the binary payload rather than in the ETW header, and whose manifest version in
+    /// TDH is the low byte of the classic qualifier (facility code).
     pub(crate) fn build_from_event_with_id(
         event: &EventRecord,
         override_event_id: u16,
+        override_version: u8,
     ) -> TdhNativeResult<Self> {
-        // Copy the EVENT_RECORD onto the stack and patch the Id field
+        // Copy the EVENT_RECORD onto the stack and patch Id and Version
         let mut patched = unsafe { *event.as_raw_ptr() };
         patched.EventHeader.EventDescriptor.Id = override_event_id;
+        patched.EventHeader.EventDescriptor.Version = override_version;
 
         // Safety: we've created a valid EVENT_RECORD copy on the stack.
         // The patched record is only used for TDH schema lookup, not for data access.

@@ -83,10 +83,11 @@ impl RealTimeCallbackData {
             });
             if has_event_id_filter {
                 log::warn!(
-                    "Provider {:?} is a classic EventLog provider (win:EventlogClassic). \
-                     Classic events always arrive with event_id == 0 in the ETW header, so \
-                     kernel-level EventId filters will not match real event IDs. \
-                     To filter by real event ID, remove the ByEventIds filter and check \
+                    "Provider {:?} advertises win:EventlogClassic. \
+                     Classic events from this provider arrive with event_id == 0 in the ETW header, so \
+                     kernel-level EventId filters will not match their real event IDs (manifest events \
+                     from mixed providers still match normally). \
+                     To filter classic events by real event ID, remove the ByEventIds filter and check \
                      schema.event_id() in your callback instead.",
                     provider.guid()
                 );
